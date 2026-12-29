@@ -188,6 +188,7 @@ namespace FailPoints
 {
     extern const char file_read_inject_version_token_mismatch[];
     extern const char file_top_k_query_condition_cache_inject_file_change[];
+    extern const char storage_file_list_files_pause[];
 }
 
 using String = std::string;
@@ -196,6 +197,9 @@ namespace
 {
 /// Bound on the recursion depth of `listFilesWithRegexpMatchingImpl`.
 constexpr size_t MAX_LIST_FILES_RECURSION_DEPTH = 1000;
+
+/// How many directory entries `listFilesWithRegexpMatchingImpl` processes between cancellation checks.
+constexpr size_t LIST_FILES_CANCELLATION_CHECK_INTERVAL = 256;
 
 /// Collapses runs of `/`, leaving `.` and `..` as written: redundant separators are the only
 /// part of a path's spelling that no filesystem lookup depends on. A `..` resolves against the
@@ -541,6 +545,8 @@ void listFilesWithRegexpMatchingImpl(
     bool deduplicate_by_canonical_path,
     bool & collapsed_a_match)
 {
+    CurrentThread::checkIfNotCancelled();
+
     if (depth > MAX_LIST_FILES_RECURSION_DEPTH)
         throw Exception(ErrorCodes::TOO_DEEP_RECURSION,
             "Maximum recursion depth ({}) exceeded while listing files for pattern '{}'.",
@@ -852,6 +858,7 @@ void listFilesWithRegexpMatchingImpl(
 
     const fs::directory_iterator end;
     std::error_code ec;
+    size_t entries_since_cancellation_check = 0;
     for (fs::directory_iterator it(pathFromString(prefix_without_globs), ec); it != end; it.increment(ec))
     {
         if (ec)
@@ -860,6 +867,13 @@ void listFilesWithRegexpMatchingImpl(
             /// were descended right away before the descents below were deferred to one sorted
             /// pass, and dropping them now would lose their matches.
             break;
+        }
+
+        if (++entries_since_cancellation_check >= LIST_FILES_CANCELLATION_CHECK_INTERVAL)
+        {
+            entries_since_cancellation_check = 0;
+            FailPointInjection::pauseFailPoint(FailPoints::storage_file_list_files_pause);
+            CurrentThread::checkIfNotCancelled();
         }
 
         const std::string full_path = pathToGenericString(it->path());
@@ -934,6 +948,7 @@ void listFilesWithRegexpMatchingImpl(
             pruning.listed_tails.insert(pathToGenericString(*listed) + '\0' + suffix_with_globs);
     }
 
+    CurrentThread::checkIfNotCancelled();
     std::sort(descents.begin(), descents.end());
 
     for (const auto & descent : descents)
